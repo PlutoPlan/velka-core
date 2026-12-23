@@ -1,0 +1,47 @@
+name: Native desktop build and test
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        required: true
+        type: string
+      target:
+        required: true
+        type: string
+      asset:
+        required: true
+        type: string
+
+env:
+  RUSTUP_TOOLCHAIN: "1.98.1"
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install exact Rust target
+        working-directory: rust
+        run: rustup toolchain install 1.98.1 --profile minimal --component clippy --target ${{ inputs.target }}
+      - name: Native locked tests, path-remapped build and final privacy scan
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python tools/artifact_privacy.py build --target "${{ inputs.target }}" --asset "${{ inputs.asset }}"
+          else
+            python3 tools/artifact_privacy.py build --target "${{ inputs.target }}" --asset "${{ inputs.asset }}"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.asset }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7

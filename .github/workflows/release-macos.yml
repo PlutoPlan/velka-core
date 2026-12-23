@@ -1,0 +1,55 @@
+name: Optional Apple Silicon desktop build
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "rust/vault-core/**"
+      - "rust/vault-cli/**"
+      - "rust/Cargo.toml"
+      - "rust/Cargo.lock"
+      - "rust/rust-toolchain.toml"
+      - ".github/workflows/release.yml"
+      - ".github/workflows/build-desktop.yml"
+      - ".github/workflows/release-macos.yml"
+      - "tools/attach_macos_release.py"
+      - "tools/artifact_privacy.py"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-desktop-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  arm64:
+    uses: ./.github/workflows/build-desktop.yml
+    with:
+      runner: macos-15
+      target: aarch64-apple-darwin
+      asset: vault-cli-macos-arm64
+
+  attach-arm64:
+    if: github.repository == 'PlutoPlan/velka-core' && github.ref == 'refs/heads/main' && github.event.repository.private == false
+    needs: arm64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 16
+    permissions:
+      contents: write
+    concurrency:
+      group: mac-attach-${{ github.sha }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: vault-cli-macos-arm64
+          path: dist
+      - name: Attach tested Apple silicon executable to base release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/attach_macos_release.py --commit "$GITHUB_SHA" --asset dist/vault-cli-macos-arm64 --wait-seconds 720

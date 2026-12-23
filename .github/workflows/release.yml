@@ -1,0 +1,150 @@
+name: Desktop release (Linux & Windows)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "rust/vault-core/**"
+      - "rust/vault-cli/**"
+      - "rust/Cargo.toml"
+      - "rust/Cargo.lock"
+      - "rust/rust-toolchain.toml"
+      - ".github/workflows/release.yml"
+      - ".github/workflows/build-desktop.yml"
+      - ".github/workflows/release-macos.yml"
+      - "tools/attach_macos_release.py"
+      - "tools/artifact_privacy.py"
+  workflow_dispatch:
+
+env:
+  RUSTUP_TOOLCHAIN: "1.98.1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vault-cli-release-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            name: vault-cli-linux-x86_64
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            name: vault-cli-windows-x86_64.exe
+    uses: ./.github/workflows/build-desktop.yml
+    with:
+      runner: ${{ matrix.os }}
+      target: ${{ matrix.target }}
+      asset: ${{ matrix.name }}
+
+  publish:
+    if: github.repository == 'PlutoPlan/velka-core' && github.ref == 'refs/heads/main' && github.event.repository.private == false
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Verify Linux/Windows and publish exact-commit release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd dist
+          expected=(vault-cli-linux-x86_64 vault-cli-windows-x86_64.exe)
+          test "$(find . -maxdepth 1 -type f | wc -l)" -eq 4
+          for name in "${expected[@]}"; do
+            test -s "$name"
+            test -s "$name.sha256"
+            sha256sum -c "$name.sha256"
+          done
+          sha256sum "${expected[@]}" > SHA256SUMS-linux-windows.txt
+          sha256sum -c SHA256SUMS-linux-windows.txt
+          tag="cli-${GITHUB_SHA}"
+          if gh release view "$tag" > /dev/null 2>&1; then
+            # Never overwrite a release, even on a workflow rerun.
+            gh release view "$tag" --json isDraft,assets | python3 -c 'import json,sys; r=json.load(sys.stdin); assert not r["isDraft"], "Existing draft requires manual review"; assert set(sys.argv[1:]) <= {a["name"] for a in r["assets"]}, "Existing release is missing validated base assets"' "${expected[@]}" "${expected[0]}.sha256" "${expected[1]}.sha256" SHA256SUMS-linux-windows.txt
+            test "$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq .object.sha)" = "$GITHUB_SHA"
+            echo "Release already published: $tag"
+            exit 0
+          fi
+          if gh api "repos/$GH_REPO/git/ref/tags/$tag" >/dev/null 2>&1; then
+            echo "Unexpected existing tag without a published release: $tag"
+            exit 1
+          fi
+          # Release-relevant tree comparison, not full commit equality. A
+          # documentation-only main push must not make a tested CLI stale.
+          # These paths match the release push filter at the top of this file.
+          latest=(--latest=false)
+          main_sha="$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)"
+          [[ "$main_sha" =~ ^[0-9a-f]{40}$ ]]
+          trees="$(mktemp -d)"
+          trap 'rm -rf "$trees"' EXIT
+          gh api "repos/$GH_REPO/git/trees/$GITHUB_SHA?recursive=1" > "$trees/tested.json"
+          gh api "repos/$GH_REPO/git/trees/$main_sha?recursive=1" > "$trees/main.json"
+          latest_ok="$(python3 - "$trees/tested.json" "$trees/main.json" <<'PY_LATEST'
+          import json
+          import sys
+
+          exact = {
+              "rust/Cargo.toml", "rust/Cargo.lock", "rust/rust-toolchain.toml",
+              ".github/workflows/release.yml", ".github/workflows/build-desktop.yml",
+              ".github/workflows/release-macos.yml", "tools/attach_macos_release.py",
+              "tools/artifact_privacy.py",
+          }
+          required = exact | {"rust/vault-core/Cargo.toml", "rust/vault-cli/Cargo.toml"}
+
+          def snapshot(filename):
+              with open(filename, encoding="utf-8") as f:
+                  data = json.load(f)
+              if data.get("truncated") is not False or not isinstance(data.get("tree"), list):
+                  raise ValueError("Cannot establish Latest eligibility from an incomplete Git tree")
+              files = {}
+              for entry in data["tree"]:
+                  path = entry["path"]
+                  if entry["type"] == "tree":
+                      continue
+                  if path in exact or path.startswith(("rust/vault-core/", "rust/vault-cli/")):
+                      if path in files or entry["type"] not in ("blob", "commit"):
+                          raise ValueError("Ambiguous release-relevant Git tree entry")
+                      sha, mode = entry["sha"], entry["mode"]
+                      if not isinstance(sha, str) or len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha):
+                          raise ValueError("Invalid release-relevant Git object hash")
+                      if not isinstance(mode, str) or not mode:
+                          raise ValueError("Missing release-relevant Git object mode")
+                      files[path] = (sha, mode, entry["type"])
+              if not required <= files.keys():
+                  raise ValueError("Required release-relevant files missing from Git tree")
+              return files
+
+          print("yes" if snapshot(sys.argv[1]) == snapshot(sys.argv[2]) else "no")
+          PY_LATEST
+          )"
+          case "$latest_ok" in
+            yes) latest=(--latest); echo "Tested release inputs still match public main." ;;
+            no) echo "Public main has newer release-relevant inputs; publish this tested tag without marking it Latest." ;;
+            *) echo "Latest eligibility could not be determined"; exit 1 ;;
+          esac
+          gh release create "$tag" "${expected[@]}" "${expected[0]}.sha256" "${expected[1]}.sha256" SHA256SUMS-linux-windows.txt \
+            --target "$GITHUB_SHA" --title "Velka desktop recovery CLI (${GITHUB_SHA:0:12})" \
+            --notes "Native CLI binaries from public commit $GITHUB_SHA.
+
+          Available: Linux x86-64 and Windows x86-64 (native tests and checksums passed).
+          macOS Apple silicon: pending/unavailable until separately native-tested.
+          macOS Intel: not provided; source build not verified on Intel.
+
+          Each executable has its own .sha256 checksum. SHA256SUMS-linux-windows.txt covers the base pair. Later Mac builds attach to this same tag only after native tests pass. See the README for verification and source-build fallback. Binaries are unsigned and not notarized." \
+            "${latest[@]}"
